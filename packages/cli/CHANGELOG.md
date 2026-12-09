@@ -1,5 +1,11 @@
 # @enke.dev/bumper
 
+## [0.21.4](https://github.com/enke-dev/bumper/compare/0.21.3...0.21.4) (2026-12-09)
+
+### Bug Fixes
+
+* **core:** unlock tauri plugin crates along with a conflicting lock ([64e585a](https://github.com/enke-dev/bumper/commit/64e585a2e6f3766c7d73f4cda6dbfa1d592f3093))
+
 ## [0.21.3](https://github.com/enke-dev/bumper/compare/0.21.2...0.21.3) (2026-11-25)
 
 ### Bug Fixes
