@@ -2,11 +2,12 @@
 // Drives the tauri feature against a tmp tauri app with cargo and the crates.io index stubbed, so
 // no network or Rust toolchain is needed.
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
+import { CARGO_CONFLICT } from '../../../testing/cargo-conflict.fixture.js';
 import { contextFor } from '../../../testing/module-context.factory.js';
 import { withTempDir } from '../../../testing/with-temp-dir.harness.js';
 import type { ExecOptions, ExecResult } from '../../../utils/exec.utils.js';
@@ -41,6 +42,7 @@ const PACKAGE = {
     '@tauri-apps/plugin-fs': '^2.7.1',
     '@tauri-apps/plugin-store': '3.0.0',
     '@tauri-apps/plugin-os': '>=2.3 <3',
+    '@tauri-apps/plugin-log': '2.10.2',
   },
 };
 
@@ -51,22 +53,25 @@ const LOCKED: [string, string][] = [
   ['tauri-plugin-store', '2.5.1'],
   ['tauri-plugin-os', '2.3.2'],
   ['tauri-plugin-dialog', '2.7.1'],
+  ['tauri-plugin-log', '2.10.2'],
 ];
 
 const PUBLISHED: Record<string, string[]> = {
   tauri: ['2.11.0', '2.12.0', '2.12.1', '2.12.7', '2.13.0', '2.13.1-rc.1'],
   'tauri-plugin-http': ['2.5.1', '2.6.0', '2.7.1', '2.8.3', '2.9.0', '3.0.0-alpha.3'],
+  'tauri-plugin-log': ['2.10.0', '2.10.2'],
 };
 
 /** A tmp tauri app: a package.json and its `src-tauri` crate. */
 function withTauriApp(
   fn: (dir: string, crateDir: string) => Promise<void>,
-  locked = LOCKED
+  locked = LOCKED,
+  pkg: object = PACKAGE
 ): Promise<void> {
   return withTempDir('tauri', async dir => {
     const crateDir = join(dir, 'src-tauri');
     await mkdir(crateDir);
-    await writeFile(join(dir, 'package.json'), JSON.stringify(PACKAGE));
+    await writeFile(join(dir, 'package.json'), JSON.stringify(pkg));
     await writeFile(join(crateDir, 'Cargo.toml'), '[package]\nname = "app"\n');
     const blocks = [
       '[[package]]\nname = "app"\nversion = "0.1.0"\n',
@@ -80,6 +85,13 @@ function withTauriApp(
   });
 }
 
+/** The lock fixture with the shared plugin crate locked as well. */
+const WITH_PLUGIN_CRATE: [string, string][] = [...LOCKED, ['tauri-plugin', '2.7.4']];
+
+/** Fails a crate's update with a resolver conflict unless the shared plugin crate is unlocked. */
+const conflictsAlone = (crate: string) => (cmd: string) =>
+  cmd.includes(`-p ${crate}@`) && !cmd.includes('-p tauri-plugin@') ? CARGO_CONFLICT : undefined;
+
 /** The lock fixture with some crates locked elsewhere. */
 const lockedWith = (moved: Record<string, string>) =>
   LOCKED.map(([name, version]): [string, string] => [name, moved[name] ?? version]);
@@ -88,6 +100,32 @@ interface StubOptions {
   published?: Record<string, string[]>;
   /** The cargo error for an update command, if it fails. */
   fail?: (cmd: string) => string | undefined;
+  /** The crates a succeeding update command moves in the lock, and where to. */
+  moves?: (cmd: string) => Record<string, string> | undefined;
+}
+
+/** Move locked crates in a lockfile, as `cargo update` would: `name` moves its first locked
+ * version, `name@version` that one exactly. */
+async function moveLocked(crateDir: string, moved: Record<string, string>): Promise<void> {
+  const file = join(crateDir, 'Cargo.lock');
+  const lock = Object.entries(moved).reduce(
+    (text, [key, version]) => {
+      const [name, from] = key.split('@');
+      const locked = from === undefined ? '[^"]+' : from.replaceAll('.', '\\.');
+      return text.replace(
+        new RegExp(`(name = "${name}"\\nversion = )"${locked}"`),
+        `$1"${version}"`
+      );
+    },
+    await readFile(file, 'utf8')
+  );
+  await writeFile(file, lock);
+}
+
+/** A crate's locked version in a lockfile. */
+async function lockedIn(crateDir: string, name: string): Promise<string | undefined> {
+  const lock = await readFile(join(crateDir, 'Cargo.lock'), 'utf8');
+  return new RegExp(`name = "${name}"\\nversion = "([^"]+)"`).exec(lock)?.[1];
 }
 
 /** Stubbed cargo + index, recording the cargo calls. */
@@ -101,6 +139,10 @@ function stubDeps(options: StubOptions = {}) {
     const failure = options.fail?.(cmd.join(' '));
     if (failure !== undefined) {
       throw new Error(`\`${cmd.join(' ')}\` failed (exit 101)\n${failure}`);
+    }
+    const moved = options.moves?.(cmd.join(' '));
+    if (moved !== undefined && opts?.cwd !== undefined) {
+      await moveLocked(opts.cwd, moved);
     }
     return { exitCode: 0, stdout: '', stderr: '' };
   };
@@ -273,6 +315,382 @@ describe('tauri feature', () => {
     });
   });
 
+  test('moves the plugin crates behind their package along when the core crate conflicts', async () => {
+    await withTauriApp(async dir => {
+      const { deps, calls } = stubDeps({ fail: conflictsAlone('tauri') });
+      await updateTauri(contextFor(dir), deps);
+      // log is on its package, store a major apart, dialog unpaired: they stay locked; the
+      // next pair aligns as usual once the core crate locked
+      assert.deepEqual(updates(calls), [
+        'cargo update -p tauri@2.12.1 --precise 2.12.7',
+        'cargo update -p tauri@2.12.1 --precise 2.12.7 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.7.4',
+        'cargo update -p tauri-plugin-http@2.6.0 --precise 2.9.0',
+      ]);
+    }, WITH_PLUGIN_CRATE);
+  });
+
+  test('a plugin conflict never moves the core crate or a plugin crate ahead of its package', async () => {
+    await withTauriApp(
+      async dir => {
+        const { deps, calls } = stubDeps({
+          // the core crate stays behind its minor, kept by the cooldown
+          fail: cmd =>
+            cmd.includes('-p tauri@') ? TOO_NEW : conflictsAlone('tauri-plugin-http')(cmd),
+        });
+        await updateTauri(contextFor(dir), deps);
+        assert.deepEqual(updates(calls, 'tauri-plugin-http'), [
+          'cargo update -p tauri-plugin-http@2.6.0 --precise 2.9.0',
+          'cargo update -p tauri-plugin-http@2.6.0 --precise 2.9.0 -p tauri-plugin@2.7.4',
+        ]);
+      },
+      [...lockedWith({ tauri: '2.11.0', 'tauri-plugin-log': '2.10.3' }), ['tauri-plugin', '2.7.4']]
+    );
+  });
+
+  test('a pair that already ran and was kept never moves along with a later one', async () => {
+    await withTauriApp(
+      async dir => {
+        const { deps, calls } = stubDeps({
+          // http runs before log and stays behind its package, kept by the cooldown
+          fail: cmd =>
+            cmd.includes('-p tauri-plugin-http@')
+              ? TOO_NEW
+              : conflictsAlone('tauri-plugin-log')(cmd),
+        });
+        await updateTauri(contextFor(dir), deps);
+        assert.deepEqual(updates(calls, 'tauri-plugin-log'), [
+          'cargo update -p tauri-plugin-log@2.10.0 --precise 2.10.2',
+          'cargo update -p tauri-plugin-log@2.10.0 --precise 2.10.2 -p tauri-plugin@2.7.4',
+        ]);
+      },
+      [...lockedWith({ 'tauri-plugin-log': '2.10.0' }), ['tauri-plugin', '2.7.4']]
+    );
+  });
+
+  test('aligns the core crate first, wherever the manifest lists its package', async () => {
+    await withTauriApp(
+      async dir => {
+        const { deps, calls } = stubDeps();
+        await updateTauri(contextFor(dir), deps);
+        assert.deepEqual(updates(calls), [
+          'cargo update -p tauri@2.12.1 --precise 2.12.7',
+          'cargo update -p tauri-plugin-http@2.6.0 --precise 2.9.0',
+        ]);
+      },
+      LOCKED,
+      {
+        dependencies: { '@tauri-apps/plugin-http': '2.9.0' },
+        devDependencies: { '@tauri-apps/api': '2.12.5' },
+      }
+    );
+  });
+
+  test('brings a crate the retry moved past its package back onto it', async () => {
+    await withTauriApp(async (dir, crateDir) => {
+      const { deps, calls } = stubDeps({
+        fail: conflictsAlone('tauri'),
+        moves: cmd =>
+          cmd.includes('-p tauri-plugin-http@2.6.0 -p tauri-plugin@')
+            ? { tauri: '2.12.7', 'tauri-plugin-http': '2.9.1' }
+            : cmd.includes('-p tauri-plugin-http@2.9.1 --precise 2.9.0')
+              ? { 'tauri-plugin-http': '2.9.0' }
+              : undefined,
+      });
+      await updateTauri(contextFor(dir), deps);
+      // on its package once settled, so its own alignment has nothing left to do
+      assert.deepEqual(updates(calls).slice(2), [
+        'cargo update -p tauri-plugin-http@2.9.1 --precise 2.9.0',
+      ]);
+      assert.equal(await lockedIn(crateDir, 'tauri'), '2.12.7');
+      assert.equal(await lockedIn(crateDir, 'tauri-plugin-http'), '2.9.0');
+    }, WITH_PLUGIN_CRATE);
+  });
+
+  test('undoes a retry whose crate past its package will not go back', async () => {
+    await withTauriApp(
+      async (dir, crateDir) => {
+        const { deps, calls } = stubDeps({
+          fail: cmd =>
+            conflictsAlone('tauri')(cmd) ??
+            (cmd.includes('-p tauri-plugin-http@2.9.1') ? CARGO_CONFLICT : undefined),
+          moves: cmd =>
+            cmd.includes('--precise 2.12.7 -p tauri-plugin-http@2.6.0')
+              ? { tauri: '2.12.7', 'tauri-plugin-http': '2.9.1' }
+              : undefined,
+        });
+        await updateTauri(contextFor(dir), deps);
+        // the older candidate locks without moving http past its package, which then aligns
+        assert.deepEqual(updates(calls).slice(1), [
+          'cargo update -p tauri@2.11.0 --precise 2.12.7 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.7.4',
+          'cargo update -p tauri-plugin-http@2.9.1 --precise 2.9.0',
+          'cargo update -p tauri@2.11.0 --precise 2.12.1',
+          'cargo update -p tauri@2.11.0 --precise 2.12.1 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.7.4',
+          'cargo update -p tauri-plugin-http@2.6.0 --precise 2.9.0',
+        ]);
+        assert.equal(await lockedIn(crateDir, 'tauri-plugin-http'), '2.6.0');
+      },
+      [...lockedWith({ tauri: '2.11.0' }), ['tauri-plugin', '2.7.4']]
+    );
+  });
+
+  test('an undone retry keeps what an earlier pair locked', async () => {
+    await withTauriApp(
+      async (dir, crateDir) => {
+        const { deps } = stubDeps({
+          fail: cmd =>
+            conflictsAlone('tauri-plugin-http')(cmd) ??
+            (cmd.includes('-p tauri-plugin-log@2.10.3') ? CARGO_CONFLICT : undefined),
+          moves: cmd =>
+            cmd.startsWith('cargo update -p tauri@2.12.1')
+              ? { tauri: '2.12.7' }
+              : cmd.startsWith('cargo update -p tauri-plugin-http@') &&
+                  cmd.includes('-p tauri-plugin-log@2.10.0')
+                ? { 'tauri-plugin-http': '2.9.0', 'tauri-plugin-log': '2.10.3' }
+                : undefined,
+        });
+        const output = await captured(() => updateTauri(contextFor(dir), deps));
+        // the core crate locked before http's retry was undone over log
+        assert.equal(await lockedIn(crateDir, 'tauri'), '2.12.7');
+        assert.equal(await lockedIn(crateDir, 'tauri-plugin-http'), '2.6.0');
+        assert.match(
+          output,
+          /tauri-plugin-log past @tauri-apps\/plugin-log 2\.10\.2, kept 2\.6\.0/
+        );
+      },
+      [...lockedWith({ 'tauri-plugin-log': '2.10.0' }), ['tauri-plugin', '2.7.4']]
+    );
+  });
+
+  test('says why a crate past its package would not go back', async () => {
+    await withTauriApp(
+      async dir => {
+        const { deps } = stubDeps({
+          fail: cmd =>
+            conflictsAlone('tauri')(cmd) ??
+            (cmd.includes('-p tauri-plugin-http@2.9.1') ? TOO_NEW : undefined),
+          moves: cmd =>
+            cmd.includes('-p tauri-plugin-http@2.6.0 -p')
+              ? { 'tauri-plugin-http': '2.9.1' }
+              : undefined,
+        });
+        const output = await captured(() => updateTauri(contextFor(dir), deps));
+        assert.match(
+          output,
+          /over tauri-plugin-http past @tauri-apps\/plugin-http 2\.9\.0 \(2\.9\.0 younger than the release age\)/
+        );
+      },
+      [...lockedWith({ tauri: '2.11.0' }), ['tauri-plugin', '2.7.4']]
+    );
+  });
+
+  test('a cargo failure bringing a crate back still surfaces', async () => {
+    await withTauriApp(async dir => {
+      const { deps } = stubDeps({
+        fail: cmd =>
+          conflictsAlone('tauri')(cmd) ??
+          (cmd.includes('-p tauri-plugin-http@2.9.1')
+            ? 'error: failed to load manifest'
+            : undefined),
+        moves: cmd =>
+          cmd.includes('-p tauri-plugin-http@2.6.0 -p')
+            ? { 'tauri-plugin-http': '2.9.1' }
+            : undefined,
+      });
+      await assert.rejects(updateTauri(contextFor(dir), deps), /failed to load manifest/);
+    }, WITH_PLUGIN_CRATE);
+  });
+
+  test('names the crate past its package when no candidate settles', async () => {
+    await withTauriApp(
+      async (dir, crateDir) => {
+        const { deps } = stubDeps({
+          fail: cmd =>
+            conflictsAlone('tauri')(cmd) ??
+            (cmd.includes('-p tauri-plugin-http@2.9.1') ? CARGO_CONFLICT : undefined),
+          moves: cmd => (cmd.includes('-p tauri@') ? { 'tauri-plugin-http': '2.9.1' } : undefined),
+        });
+        const output = await captured(() => updateTauri(contextFor(dir), deps));
+        assert.match(
+          output,
+          /tauri fitting @tauri-apps\/api 2\.12\.5 conflicts with the lock over tauri-plugin-http past @tauri-apps\/plugin-http 2\.9\.0, kept 2\.11\.0/
+        );
+        assert.equal(await lockedIn(crateDir, 'tauri'), '2.11.0');
+      },
+      [...lockedWith({ tauri: '2.11.0' }), ['tauri-plugin', '2.7.4']]
+    );
+  });
+
+  test('keeps a young lock the retry took back, and retries without it', async () => {
+    await withTauriApp(
+      async (dir, crateDir) => {
+        const { deps, calls } = stubDeps({
+          // settled once http moves along, whatever the shared plugin crate does
+          fail: cmd =>
+            cmd.includes('-p tauri@') && !cmd.includes('-p tauri-plugin-http@')
+              ? CARGO_CONFLICT
+              : undefined,
+          // under the cooldown, unlocking it takes the shared plugin crate back
+          moves: cmd =>
+            cmd.includes('-p tauri-plugin@2.8.0') ? { 'tauri-plugin': '2.7.4' } : undefined,
+        });
+        await updateTauri(contextFor(dir), deps);
+        assert.deepEqual(updates(calls, 'tauri@'), [
+          'cargo update -p tauri@2.12.1 --precise 2.12.7',
+          'cargo update -p tauri@2.12.1 --precise 2.12.7 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.8.0',
+          'cargo update -p tauri@2.12.1 --precise 2.12.7 -p tauri-plugin-http@2.6.0',
+        ]);
+        assert.equal(await lockedIn(crateDir, 'tauri-plugin'), '2.8.0');
+      },
+      [...LOCKED, ['tauri-plugin', '2.8.0']]
+    );
+  });
+
+  test('with only a young lock to move along, keeps it and tries the older candidates', async () => {
+    await withTauriApp(
+      async (dir, crateDir) => {
+        const { deps, calls } = stubDeps({
+          fail: cmd =>
+            cmd.includes('-p tauri@') && !cmd.includes('-p tauri-plugin@')
+              ? CARGO_CONFLICT
+              : undefined,
+          moves: cmd =>
+            cmd.includes('-p tauri-plugin@2.8.0') ? { 'tauri-plugin': '2.7.4' } : undefined,
+        });
+        const output = await captured(() => updateTauri(contextFor(dir), deps));
+        // http on its package, so the shared plugin crate is all there is to move
+        assert.deepEqual(updates(calls, 'tauri@'), [
+          'cargo update -p tauri@2.11.0 --precise 2.12.7',
+          'cargo update -p tauri@2.11.0 --precise 2.12.7 -p tauri-plugin@2.8.0',
+          'cargo update -p tauri@2.11.0 --precise 2.12.1',
+          'cargo update -p tauri@2.11.0 --precise 2.12.1 -p tauri-plugin@2.8.0',
+          'cargo update -p tauri@2.11.0 --precise 2.12.0',
+          'cargo update -p tauri@2.11.0 --precise 2.12.0 -p tauri-plugin@2.8.0',
+        ]);
+        assert.match(
+          output,
+          /conflicts with the lock over tauri-plugin going back from 2\.8\.0, kept 2\.11\.0/
+        );
+        assert.equal(await lockedIn(crateDir, 'tauri-plugin'), '2.8.0');
+      },
+      [...lockedWith({ tauri: '2.11.0', 'tauri-plugin-http': '2.9.0' }), ['tauri-plugin', '2.8.0']]
+    );
+  });
+
+  test('keeps a young lock of one major while another moves along', async () => {
+    await withTauriApp(
+      async dir => {
+        const { deps, calls } = stubDeps({
+          fail: cmd =>
+            cmd.includes('-p tauri@') && !cmd.includes('-p tauri-plugin-http@')
+              ? CARGO_CONFLICT
+              : undefined,
+          moves: cmd =>
+            cmd.includes('-p tauri-plugin@1.9.0') ? { 'tauri-plugin@1.9.0': '1.8.0' } : undefined,
+        });
+        await updateTauri(contextFor(dir), deps);
+        assert.deepEqual(updates(calls, 'tauri@').slice(1), [
+          'cargo update -p tauri@2.12.1 --precise 2.12.7 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.8.0 -p tauri-plugin@1.9.0',
+          'cargo update -p tauri@2.12.1 --precise 2.12.7 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.8.0',
+        ]);
+      },
+      [...LOCKED, ['tauri-plugin', '2.8.0'], ['tauri-plugin', '1.9.0']]
+    );
+  });
+
+  test('unlocks every locked version of the shared plugin crate', async () => {
+    await withTauriApp(
+      async dir => {
+        const { deps, calls } = stubDeps({ fail: conflictsAlone('tauri') });
+        await updateTauri(contextFor(dir), deps);
+        assert.equal(
+          updates(calls, 'tauri@')[1],
+          'cargo update -p tauri@2.12.1 --precise 2.12.7 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.7.4 -p tauri-plugin@1.9.0'
+        );
+      },
+      [...WITH_PLUGIN_CRATE, ['tauri-plugin', '1.9.0']]
+    );
+  });
+
+  test('a candidate too young after the unlock gives way to an older one, tried alone first', async () => {
+    await withTauriApp(
+      async dir => {
+        const { deps, calls } = stubDeps({
+          fail: cmd =>
+            conflictsAlone('tauri')(cmd) ??
+            (cmd.includes('--precise 2.12.7') ? TOO_NEW : undefined),
+        });
+        await updateTauri(contextFor(dir), deps);
+        assert.deepEqual(updates(calls, 'tauri@'), [
+          'cargo update -p tauri@2.11.0 --precise 2.12.7',
+          'cargo update -p tauri@2.11.0 --precise 2.12.7 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.7.4',
+          'cargo update -p tauri@2.11.0 --precise 2.12.1',
+          'cargo update -p tauri@2.11.0 --precise 2.12.1 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.7.4',
+        ]);
+      },
+      [...lockedWith({ tauri: '2.11.0' }), ['tauri-plugin', '2.7.4']]
+    );
+  });
+
+  test('a conflict the unlock does not settle tries the older candidates, then keeps the lock', async () => {
+    await withTauriApp(
+      async dir => {
+        const { deps, calls } = stubDeps({
+          fail: cmd => (cmd.includes('-p tauri@') ? CARGO_CONFLICT : undefined),
+        });
+        const output = await captured(() => updateTauri(contextFor(dir), deps));
+        assert.deepEqual(updates(calls, 'tauri@'), [
+          'cargo update -p tauri@2.11.0 --precise 2.12.7',
+          'cargo update -p tauri@2.11.0 --precise 2.12.7 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.7.4',
+          'cargo update -p tauri@2.11.0 --precise 2.12.1',
+          'cargo update -p tauri@2.11.0 --precise 2.12.1 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.7.4',
+          'cargo update -p tauri@2.11.0 --precise 2.12.0',
+          'cargo update -p tauri@2.11.0 --precise 2.12.0 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.7.4',
+        ]);
+        assert.match(
+          output,
+          /tauri fitting @tauri-apps\/api 2\.12\.5 conflicts with the lock over tauri-utils, kept 2\.11\.0 \(run `cargo update -p tauri --precise <version>`/
+        );
+      },
+      [...lockedWith({ tauri: '2.11.0' }), ['tauri-plugin', '2.7.4']]
+    );
+  });
+
+  test('an older candidate that locks alone moves nothing along', async () => {
+    await withTauriApp(
+      async dir => {
+        const { deps, calls } = stubDeps({
+          fail: cmd => (cmd.includes('--precise 2.12.7') ? CARGO_CONFLICT : undefined),
+        });
+        await updateTauri(contextFor(dir), deps);
+        assert.deepEqual(updates(calls, 'tauri@'), [
+          'cargo update -p tauri@2.11.0 --precise 2.12.7',
+          'cargo update -p tauri@2.11.0 --precise 2.12.7 -p tauri-plugin-http@2.6.0 -p tauri-plugin@2.7.4',
+          'cargo update -p tauri@2.11.0 --precise 2.12.1',
+        ]);
+      },
+      [...lockedWith({ tauri: '2.11.0' }), ['tauri-plugin', '2.7.4']]
+    );
+  });
+
+  test('with nothing to move along, a conflict still tries the older candidates', async () => {
+    await withTauriApp(async dir => {
+      const { deps, calls } = stubDeps({
+        fail: cmd => (cmd.includes('-p tauri-plugin-http@') ? CARGO_CONFLICT : undefined),
+      });
+      const output = await captured(() => updateTauri(contextFor(dir), deps));
+      // no shared plugin crate locked, the core crate never moves along for a plugin
+      assert.deepEqual(updates(calls, 'tauri-plugin-http'), [
+        'cargo update -p tauri-plugin-http@2.6.0 --precise 2.9.0',
+        'cargo update -p tauri-plugin-http@2.6.0 --precise 2.8.3',
+        'cargo update -p tauri-plugin-http@2.6.0 --precise 2.7.1',
+      ]);
+      assert.match(
+        output,
+        /tauri-plugin-http fitting .* conflicts with the lock over tauri-utils, kept 2\.6\.0/
+      );
+    });
+  });
+
   test('says so when no crate on crates.io fits the package', async () => {
     await withTauriApp(async dir => {
       const { deps, calls } = stubDeps({
@@ -309,6 +727,7 @@ describe('tauri feature', () => {
       assert.deepEqual((await tauriFeature.managedCrates?.(ctx))?.sort(), [
         'tauri',
         'tauri-plugin-http',
+        'tauri-plugin-log',
       ]);
       // fs is a caret range and store a major apart, so the cargo update keeps them current
     });

@@ -283,7 +283,19 @@ plugin's JavaScript and Rust side exchange IPC payloads, so a pair apart breaks 
 apart from `@tauri-apps/api` and takes the newest release of its minor, the one the tauri CLI
 requires ("Found version mismatched Tauri packages"). It stays inside the cooldown too: a version
 younger than it gives way to the next older fitting one, or the lock is kept for a later run. A
-`Cargo.toml` requirement the version falls below keeps the lock as well, with a note.
+`Cargo.toml` requirement the version falls below keeps the lock as well, with a note. tauri
+releases its crates in step, so a version cargo can't lock alone (tauri 2.13 needs a
+`tauri-utils` the locked `tauri-plugin` 2.7 rules out) is retried with the shared `tauri-plugin`
+crate and every plugin crate still behind its package unlocked along. Only plugins whose own
+alignment is yet to run move along: the `tauri` crate is aligned first and never moves with a
+plugin, and a plugin already kept stays kept. Unlocked crates take the newest release cargo
+allows, which may pass their package; such a crate is brought back onto its package right away,
+and if it won't go, the whole retry is undone, so no crate moved along is left ahead of its
+package. Nor does a retry take an unlocked crate back below its lock, as the cooldown would for a
+young version locked on purpose: the retry is undone and tried again with that crate kept. If the
+retry doesn't settle it either, the next older fitting version is tried, alone first again, and
+a lock that doesn't fit its package is kept with a note once none locks. A cargo failure other
+than these refusals still fails the run.
 
 #### Consuming your own fresh releases (`--allow-young`)
 

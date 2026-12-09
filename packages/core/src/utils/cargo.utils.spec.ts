@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
+import { CARGO_CONFLICT } from '../testing/cargo-conflict.fixture.js';
 import { contextFor } from '../testing/module-context.factory.js';
 import { withTempDir } from '../testing/with-temp-dir.harness.js';
 import {
@@ -14,6 +15,7 @@ import {
   findCargoDirs,
   parseCargoLock,
   parseCargoUpdate,
+  resolverConflict,
   setsCratesIoPublishAge,
   sparseIndexPath,
   tooNewCrate,
@@ -178,6 +180,14 @@ describe('unmetRequirement', () => {
   test('names the requirement a precise version falls outside of, null for other failures', () => {
     assert.equal(unmetRequirement(UNMET), 'tauri-plugin-opener = "^2.5"');
     assert.equal(unmetRequirement(TOO_NEW), null);
+  });
+});
+
+describe('resolverConflict', () => {
+  test('names the crate cargo could not settle, null for other failures', () => {
+    assert.equal(resolverConflict(CARGO_CONFLICT), 'tauri-utils');
+    assert.equal(resolverConflict(TOO_NEW), null);
+    assert.equal(resolverConflict(UNMET), null);
   });
 });
 

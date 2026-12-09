@@ -349,6 +349,17 @@ export function unmetRequirement(message: string): string | null {
     : null;
 }
 
+/**
+ * The crate cargo could not settle when a `--precise` version clashes with the rest of the lock
+ * (`failed to select a version for \`tauri-utils\`` … `which could resolve this conflict`), or null
+ * for any other failure.
+ */
+export function resolverConflict(message: string): string | null {
+  return message.includes('which could resolve this conflict')
+    ? (/failed to select a version for `([^`]+)`/.exec(message)?.[1] ?? null)
+    : null;
+}
+
 /** Path of a crate in the crates.io sparse index (`se/rd/serde`, `3/s/syn`, `2/cc`). */
 export function sparseIndexPath(crate: string): string {
   const name = crate.toLowerCase();
