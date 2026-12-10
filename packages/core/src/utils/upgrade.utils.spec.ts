@@ -20,11 +20,13 @@ let dir: string;
 let latest: Record<string, string | null>;
 let versions: Record<string, string[]>;
 let peers: Record<string, Record<string, string>>;
+let requires: Record<string, Record<string, string>>;
 
 /**
  * Offline stand-in for the network-backed registry lookups. `latest` feeds the global-latest
  * lookup; `peers` (keyed by package name) stands for the peers of the version being bumped *to*;
- * `versions` is the candidate pool `maxSatisfyingRanges` filters. That lookup runs the *real*
+ * `versions` is the candidate pool `maxSatisfyingRanges` filters; `requires` (keyed `name@version`)
+ * holds the `dependencies` of a release. That lookup runs the *real*
  * verkit `satisfies` intersection here — order-independent, `||` honored — so the tests exercise
  * the actual cap algebra rather than a hard-coded answer.
  */
@@ -36,6 +38,7 @@ const lookups: RegistryLookups = {
       .filter(v => ranges.every(range => satisfies(v, range)))
       .sort(compareReversed)[0] ?? null,
   peerDependencies: async pkg => peers[pkg] ?? {},
+  dependencies: async (pkg, version) => requires[`${pkg}@${version}`] ?? {},
 };
 
 function ctx(overrides: Partial<ModuleContext> = {}): ModuleContext {
@@ -73,6 +76,7 @@ beforeEach(async () => {
   latest = {};
   versions = {};
   peers = {};
+  requires = {};
 });
 
 afterEach(async () => {
@@ -431,6 +435,130 @@ describe('upgradeAllWorkspaces', () => {
     const pkg = await readPackageJson(dir);
     assert.equal(pkg?.dependencies?.['foo'], '4.0.0', 'overridden → uncapped');
     assert.equal(pkg?.dependencies?.['baz'], '3.7.0', 'not overridden → still capped');
+  });
+
+  test('holds a dependency needing another version of a package the overrides pin', async () => {
+    // Regression (optiscaners/firmware-schemas): vite 8.4 requires rolldown `~1.4.0`, the overrides
+    // forced 1.2.13, and the bump only broke at build time
+    latest = { vite: '8.4.2' };
+    versions = { vite: ['8.3.8', '8.3.9', '8.4.0', '8.4.2'] };
+    requires = {
+      'vite@8.4.2': { rolldown: '~1.4.0' },
+      'vite@8.4.0': { rolldown: '~1.4.0' },
+      'vite@8.3.9': { rolldown: '1.2.13' },
+    };
+    await writePkg({
+      name: 'root',
+      devDependencies: { vite: '8.3.8' },
+      overrides: { rolldown: '1.2.13' },
+    });
+
+    const out = captureStdout();
+    try {
+      await upgradeAllWorkspaces(ctx(), lookups);
+    } finally {
+      out.restore();
+    }
+
+    const pkg = await readPackageJson(dir);
+    assert.equal(pkg?.devDependencies?.['vite'], '8.3.9');
+    assert.ok(
+      out
+        .output()
+        .includes(
+          'vite held at 8.3.9, latest 8.4.2 is excluded by rolldown 1.2.13 forced by overrides, vite@8.4.2 needs ~1.4.0'
+        )
+    );
+    // the pin itself is the user's call, it is never moved for the dependency
+    assert.deepEqual(pkg?.['overrides'], { rolldown: '1.2.13' });
+  });
+
+  test('keeps a dependency when no newer release fits the override pin', async () => {
+    latest = { vite: '8.4.2' };
+    versions = { vite: ['8.3.8', '8.4.0', '8.4.2'] };
+    requires = { 'vite@8.4.2': { rolldown: '~1.4.0' }, 'vite@8.4.0': { rolldown: '~1.4.0' } };
+    await writePkg({
+      name: 'root',
+      devDependencies: { vite: '^8.3.8' },
+      resolutions: { '**/rolldown': '1.2.13' },
+    });
+
+    const out = captureStdout();
+    try {
+      await upgradeAllWorkspaces(ctx(), lookups);
+    } finally {
+      out.restore();
+    }
+
+    const pkg = await readPackageJson(dir);
+    assert.equal(pkg?.devDependencies?.['vite'], '^8.3.8');
+    assert.ok(
+      out.output().includes('vite held at 8.3.8, latest 8.4.2 is excluded by rolldown 1.2.13')
+    );
+  });
+
+  test('bumps past an override pin the new release still fits', async () => {
+    latest = { vite: '8.4.2' };
+    versions = { vite: ['8.3.8', '8.4.2'] };
+    requires = { 'vite@8.4.2': { rolldown: '^1.2.0' } };
+    await writePkg({
+      name: 'root',
+      devDependencies: { vite: '8.3.8' },
+      overrides: { rolldown: '1.2.13' },
+    });
+
+    await upgradeAllWorkspaces(ctx(), lookups);
+
+    const pkg = await readPackageJson(dir);
+    assert.equal(pkg?.devDependencies?.['vite'], '8.4.2');
+  });
+
+  test('only a concrete, repo-wide pin of an indirect package holds a dependency', async () => {
+    // a pin on a direct dependency follows its bump, and a range-scoped key, a reference or a
+    // range force nothing a dependency clashes with for certain
+    latest = { vite: '8.4.2', rolldown: '1.4.0', esbuild: '0.28.0', lightningcss: '1.33.0' };
+    versions = { vite: ['8.3.8', '8.4.2'], rolldown: ['1.2.13', '1.4.0'] };
+    requires = {
+      'vite@8.4.2': {
+        rolldown: '~1.4.0',
+        esbuild: '^0.28.0',
+        lightningcss: '^1.33.0',
+        picomatch: '^4.0.7',
+      },
+    };
+    await writePkg({
+      name: 'root',
+      devDependencies: { vite: '8.3.8', rolldown: '1.2.13' },
+      overrides: {
+        rolldown: '1.2.13',
+        'esbuild@0': '0.27.0',
+        lightningcss: '$lightningcss',
+        picomatch: '~4.0.0',
+      },
+    });
+
+    await upgradeAllWorkspaces(ctx(), lookups);
+
+    const pkg = await readPackageJson(dir);
+    assert.equal(pkg?.devDependencies?.['vite'], '8.4.2');
+  });
+
+  test('a pnpm-workspace.yaml pin holds a dependency too', async () => {
+    latest = { vite: '8.4.2' };
+    versions = { vite: ['8.3.8', '8.4.2'] };
+    requires = { 'vite@8.4.2': { rolldown: '~1.4.0' } };
+    await writePkg({ name: 'root', devDependencies: { vite: '8.3.8' } });
+    await writeFile(
+      join(dir, 'pnpm-workspace.yaml'),
+      ['overrides:', "  rolldown: '1.2.13' # dns polyfill breaks on 1.2.15", 'allowBuilds:'].join(
+        '\n'
+      )
+    );
+
+    await upgradeAllWorkspaces(ctx({ packageManager: PackageManager.Pnpm }), lookups);
+
+    const pkg = await readPackageJson(dir);
+    assert.equal(pkg?.devDependencies?.['vite'], '8.3.8');
   });
 
   test('caps on a wildcard/partial peer range', async () => {

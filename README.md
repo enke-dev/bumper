@@ -47,6 +47,16 @@ A cap never lowers a version though: a package already outside a peer range stay
 reported as e.g. `foo kept at 3.9.9, never lowered, though outside >=1 <3 (peer-pkg@1.0.0)`. The
 repo runs on that version, and walking it back can break more than the peer mismatch does.
 
+An **override pin** holds back the same way, the other way round. When the root manifest forces
+an exact version of a package the repo doesn't depend on directly (`"overrides": { "rolldown":
+"1.2.13" }`, `resolutions`, `pnpm.overrides` or `pnpm-workspace.yaml`), a dependency whose bump
+`dependencies` requires another version of it is held at its newest release that still fits the
+pin, reported as e.g. `vite held at 8.3.9, latest 8.4.2 is excluded by rolldown 1.2.13 forced by
+overrides, vite@8.4.2 needs ~1.4.0`. Bumping past it would run the dependency on a version it
+doesn't support, which only the build reports. The pin itself is never moved, it's the repo's
+call: the hold releases once the pin is raised or dropped. Pins of direct dependencies follow
+their bump instead, and ranges, `$references` and range-scoped keys (`pkg@1.x`) pin nothing.
+
 > **Note** — most network runs through subprocesses (`curl` for the Node dist index, `pnpm`/`npm
 view` for versions, `actions-up` via `bunx`), so private-registry auth is handled by the tools
 > that own it — the repo's own `.npmrc` just works. The `docker-images` feature is the exception: it

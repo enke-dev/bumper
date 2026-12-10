@@ -7,6 +7,7 @@ import type { ModuleContext } from '../context/context.types.js';
 import { allDependencies, pathExists, readPackageJson, writePackageJson } from './fs.utils.js';
 import type { ReleaseAgeGate } from './npm-registry.utils.js';
 import {
+  dependenciesOf,
   latestEligibleVersion,
   maxSatisfyingRanges,
   peerDependenciesOf,
@@ -44,14 +45,25 @@ export interface RegistryLookups {
     tool: string,
     cwd: string
   ) => Promise<Record<string, string>>;
+  dependencies: (
+    pkg: string,
+    version: string,
+    tool: string,
+    cwd: string
+  ) => Promise<Record<string, string>>;
 }
 
 /** A range capping a package's bump, and who declared it: a dependency (`name@version`, from its
- * peers) or the manifest itself (its own range for the package). */
+ * peers), the manifest itself (its own range for the package) or an override pin, whose `cause`
+ * then names the clash in place of the range. */
 interface CapRange {
   range: string;
   by: string;
+  cause?: string;
 }
+
+/** Most versions walked back for a dependency clashing with an override pin, before keeping it. */
+const OVERRIDE_PIN_STEPS = 20;
 
 /**
  * The real, network-backed lookups, bound to the repo's minimum-release-age gate so every
@@ -63,6 +75,7 @@ export function registryLookups(gate: ReleaseAgeGate): RegistryLookups {
     maxSatisfyingRanges: (pkg, ranges, tool, cwd) =>
       maxSatisfyingRanges(pkg, ranges, tool, cwd, gate),
     peerDependencies: peerDependenciesOf,
+    dependencies: dependenciesOf,
   };
 }
 
@@ -111,14 +124,14 @@ function overriddenTopLevelNames(node: unknown): string[] {
 }
 
 /**
- * Package names under the `overrides:` block of a `pnpm-workspace.yaml` body. pnpm 11 dropped the
+ * The entries (`name`, `spec`) under the `overrides:` block of a `pnpm-workspace.yaml` body. pnpm 11 dropped the
  * `pnpm` field in `package.json` ("no longer read by pnpm ... see the new home of each setting"),
  * so on current pnpm this file is the *only* place an override lives — miss it and every pnpm repo
  * silently keeps getting capped. Parsed line-wise like the `packages:` block in the workspace
  * detector rather than pulling in a YAML dependency: the block is a flat `name: spec` map.
  */
-function parsePnpmOverrides(yaml: string): string[] {
-  return yaml.split('\n').reduce<{ inBlock: boolean; names: string[] }>(
+function parsePnpmOverrides(yaml: string): [string, string][] {
+  return yaml.split('\n').reduce<{ inBlock: boolean; entries: [string, string][] }>(
     (state, raw) => {
       const line = raw.replace(/\s+$/, '');
       if (/^overrides:\s*$/.test(line)) {
@@ -127,16 +140,24 @@ function parsePnpmOverrides(yaml: string): string[] {
       if (!state.inBlock || line.trim() === '' || line.trim().startsWith('#')) {
         return state;
       }
-      const entry = line.match(/^\s+['"]?(@?[^'":]+)['"]?\s*:/);
+      const entry = line.match(/^\s+['"]?(@?[^'":]+)['"]?\s*:\s*['"]?([^'"#]*?)['"]?\s*(?:#.*)?$/);
       if (entry?.[1]) {
-        state.names.push(entry[1].trim());
+        state.entries.push([entry[1].trim(), entry[2]?.trim() ?? '']);
         return state;
       }
       // a next top-level key ends the block
       return /^\S/.test(line) ? { ...state, inBlock: false } : state;
     },
-    { inBlock: false, names: [] }
-  ).names;
+    { inBlock: false, entries: [] }
+  ).entries;
+}
+
+/** The `pnpm-workspace.yaml` override entries of a repo, none without the file. */
+async function pnpmWorkspaceOverrides(cwd: string): Promise<[string, string][]> {
+  const workspaceFile = join(cwd, 'pnpm-workspace.yaml');
+  return (await pathExists(workspaceFile))
+    ? parsePnpmOverrides(await readFile(workspaceFile, 'utf8'))
+    : [];
 }
 
 /**
@@ -151,12 +172,37 @@ function parsePnpmOverrides(yaml: string): string[] {
  * the overridden package is still bumped to latest like any other.
  */
 async function overriddenNames(cwd: string, root: PackageJson | undefined): Promise<Set<string>> {
-  const workspaceFile = join(cwd, 'pnpm-workspace.yaml');
-  const yaml = (await pathExists(workspaceFile)) ? await readFile(workspaceFile, 'utf8') : '';
+  const yamlNames = (await pnpmWorkspaceOverrides(cwd)).map(([name]) => name);
   return new Set(
-    [...overrideTrees(root).flatMap(overriddenTopLevelNames), ...parsePnpmOverrides(yaml)].filter(
-      Boolean
-    )
+    [...overrideTrees(root).flatMap(overriddenTopLevelNames), ...yamlNames].filter(Boolean)
+  );
+}
+
+/**
+ * The versions the root manifest forces on packages the repo does not depend on directly, from
+ * top-level override entries with an exact version (`"rolldown": "1.2.13"`). Such a pin stays
+ * put whatever gets bumped, unlike one on a direct dependency, which follows it (see
+ * {@link rewriteOverrideTree}). Range-scoped keys (`pkg@1.x`), references (`$pkg`), aliases and
+ * ranges, `^`/`~` ones too, are left out: they force nothing a dependency could clash with for
+ * certain.
+ */
+async function overridePins(
+  cwd: string,
+  root: PackageJson | undefined,
+  direct: ReadonlySet<string>
+): Promise<Map<string, string>> {
+  const entries = [
+    ...overrideTrees(root).flatMap(tree =>
+      tree !== null && typeof tree === 'object' ? Object.entries(tree) : []
+    ),
+    ...(await pnpmWorkspaceOverrides(cwd)),
+  ];
+  return new Map(
+    entries
+      .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+      .filter(([key]) => !/(?<!^)@/.test(key.replace(/^(\*\*\/)+/, '')))
+      .map(([key, spec]) => [overrideKeyName(key), spec] as const)
+      .filter(([name, spec]) => !direct.has(name) && isValid(spec))
   );
 }
 
@@ -274,6 +320,114 @@ async function collectPeerCaps(
   return collected;
 }
 
+/** An override pin a dependency version clashes with: the pinned package, its pin, and the range
+ * the dependency requires instead. */
+interface PinClash {
+  pkg: string;
+  pin: string;
+  range: string;
+}
+
+/** The first override pin `dep@version` requires another version of, through its `dependencies`. */
+async function pinClash(
+  dep: string,
+  version: string,
+  pins: ReadonlyMap<string, string>,
+  tool: string,
+  cwd: string,
+  lookups: RegistryLookups
+): Promise<PinClash | null> {
+  const required = await lookups.dependencies(dep, version, tool, cwd);
+  const clash = [...pins].find(([pkg, pin]) => {
+    const range = required[pkg];
+    return (
+      range !== undefined && (isPinnable(range) || isVersionRange(range)) && !satisfies(pin, range)
+    );
+  });
+  return clash ? { pkg: clash[0], pin: clash[1], range: required[clash[0]] ?? '' } : null;
+}
+
+/**
+ * The newest version of `dep` between `floor` (excluded) and `upper` (excluded) whose
+ * dependencies fit every override pin, walking down one release at a time; `floor` when none does
+ * within {@link OVERRIDE_PIN_STEPS}: the repo stays on the version it runs on.
+ */
+async function newestFittingPins(
+  dep: string,
+  floor: string,
+  upper: string,
+  pins: ReadonlyMap<string, string>,
+  tool: string,
+  cwd: string,
+  lookups: RegistryLookups,
+  steps = OVERRIDE_PIN_STEPS
+): Promise<string> {
+  const candidate =
+    steps > 0
+      ? await lookups.maxSatisfyingRanges(dep, [`>${floor}`, `<${upper}`], tool, cwd)
+      : null;
+  if (!candidate) {
+    return floor;
+  }
+  return (await pinClash(dep, candidate, pins, tool, cwd, lookups))
+    ? newestFittingPins(dep, floor, candidate, pins, tool, cwd, lookups, steps - 1)
+    : candidate;
+}
+
+/** The lowest concrete version `name` is pinned to across the manifests, null when it has none. */
+function lowestPinned(pkgs: Map<string, PackageJson>, name: string): string | null {
+  return [...pkgs.values()]
+    .map(pkg => allDependencies(pkg)[name])
+    .filter((spec): spec is string => spec !== undefined && isPinnable(spec))
+    .map(spec => spec.replace(/^[\^~]/, ''))
+    .reduce<string | null>((low, v) => (low === null || isLessThan(v, low) ? v : low), null);
+}
+
+/**
+ * Caps from the override pins (see {@link overridePins}), paired with the peer caps: a dependency
+ * whose bump requires another version of a pinned package than the pin is held at its newest
+ * release still fitting the pin, as a peer range holds the package it names. Bumping past it puts
+ * the dependency on a package version it does not support, which only the build then reports, as
+ * vite 8.4 requiring rolldown `~1.4.0` while the overrides forced `1.2.13`. The hold releases once
+ * the pin is moved or dropped.
+ */
+async function collectOverrideCaps(
+  pkgs: Map<string, PackageJson>,
+  names: string[],
+  latest: Map<string, string | null>,
+  pins: ReadonlyMap<string, string>,
+  tool: string,
+  cwd: string,
+  lookups: RegistryLookups
+): Promise<Map<string, CapRange[]>> {
+  if (pins.size === 0) {
+    return new Map();
+  }
+  const caps = await Promise.all(
+    names.map(async name => {
+      const target = latest.get(name);
+      const floor = lowestPinned(pkgs, name);
+      if (!target || !floor || !isLessThan(floor, target)) {
+        return null;
+      }
+      const clash = await pinClash(name, target, pins, tool, cwd, lookups);
+      if (!clash) {
+        return null;
+      }
+      const fitting = await newestFittingPins(name, floor, target, pins, tool, cwd, lookups);
+      const cause = `${clash.pkg} ${clash.pin} forced by overrides, ${name}@${target} needs ${clash.range}`;
+      const cap: CapRange = { range: `<=${fitting}`, by: 'overrides', cause };
+      return [name, [cap]] as [string, CapRange[]];
+    })
+  );
+  return new Map(caps.filter(cap => cap !== null));
+}
+
+/** The caps a note names as cause: the clash for an override pin, else the range and its owner. */
+function describeCaps(caps: CapRange[]): string {
+  return caps.map(({ range, by, cause }) => cause ?? `${range} (${by})`).join(', ');
+}
+
 /**
  * Resolve latest versions for many packages with bounded concurrency: each lookup is
  * gated on the one `CONCURRENCY` slots earlier finishing, so at most `CONCURRENCY` run at
@@ -349,13 +503,20 @@ export async function upgradeAllWorkspaces(
   // A peer cap applies unless another module owns the package, or the root manifest force-resolves
   // it — an override already settles the conflict the peer range describes.
   const capExempt = new Set([...managed, ...(await overriddenNames(ctx.cwd, pkgs.get(ctx.cwd)))]);
+  const dependencyNames = collectDependencyNames(pkgs);
   const peerCaps = await collectPeerCaps(
     ctx.cwd,
-    collectDependencyNames(pkgs),
+    dependencyNames,
     latest,
     capExempt,
     tool,
     lookups
+  );
+  // an override pin holds back the dependencies that need another version of it, like a peer
+  const pins = await overridePins(ctx.cwd, pkgs.get(ctx.cwd), new Set(dependencyNames));
+  const overrideCaps = await collectOverrideCaps(pkgs, names, latest, pins, tool, ctx.cwd, lookups);
+  overrideCaps.forEach((caps, name) =>
+    peerCaps.set(name, [...(peerCaps.get(name) ?? []), ...caps])
   );
 
   const root = pkgs.get(ctx.cwd);
@@ -388,14 +549,12 @@ export async function upgradeAllWorkspaces(
   );
   ctx.keptAhead = [...keptAhead];
   // a cap silently keeping a package off `latest` looks like a bumper bug, so name its cause
-  heldBack.forEach(({ version, latest: newest, caps }, name) => {
-    const causes = caps.map(({ range, by }) => `${range} (${by})`).join(', ');
-    stepNote(`${name} held at ${version}, latest ${newest} is excluded by ${causes}`);
-  });
-  outsideCaps.forEach(({ version, caps }, name) => {
-    const causes = caps.map(({ range, by }) => `${range} (${by})`).join(', ');
-    stepNote(`${name} kept at ${version}, never lowered, though outside ${causes}`);
-  });
+  heldBack.forEach(({ version, latest: newest, caps }, name) =>
+    stepNote(`${name} held at ${version}, latest ${newest} is excluded by ${describeCaps(caps)}`)
+  );
+  outsideCaps.forEach(({ version, caps }, name) =>
+    stepNote(`${name} kept at ${version}, never lowered, though outside ${describeCaps(caps)}`)
+  );
   // Override trees live in the root manifest only, whichever field spelling is used.
   const resolved = new Map<string, string | null>([...latest, ...applied]);
   const overridesChanged =

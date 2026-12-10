@@ -278,18 +278,39 @@ async function knownVersions(
  * version declares no peers, or on any error/unparseable output. Passing an exact version
  * (not a range) keeps the output a single object rather than a per-version array.
  */
-export async function peerDependenciesOf(
+export function peerDependenciesOf(
   pkg: string,
   version: string,
   tool: string,
   cwd: string,
   run: typeof exec = exec
 ): Promise<Record<string, string>> {
+  return dependencyFieldOf('peerDependencies', pkg, version, tool, cwd, run);
+}
+
+/** The `dependencies` an *exact* package version declares, read like {@link peerDependenciesOf}. */
+export function dependenciesOf(
+  pkg: string,
+  version: string,
+  tool: string,
+  cwd: string,
+  run: typeof exec = exec
+): Promise<Record<string, string>> {
+  return dependencyFieldOf('dependencies', pkg, version, tool, cwd, run);
+}
+
+async function dependencyFieldOf(
+  field: 'dependencies' | 'peerDependencies',
+  pkg: string,
+  version: string,
+  tool: string,
+  cwd: string,
+  run: typeof exec
+): Promise<Record<string, string>> {
   try {
-    const { exitCode, stdout } = await run(
-      [tool, 'view', `${pkg}@${version}`, 'peerDependencies', '--json'],
-      { cwd }
-    );
+    const { exitCode, stdout } = await run([tool, 'view', `${pkg}@${version}`, field, '--json'], {
+      cwd,
+    });
     const trimmed = stdout.trim();
     if (exitCode !== 0 || !trimmed) {
       return {};

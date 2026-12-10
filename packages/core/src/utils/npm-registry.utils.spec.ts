@@ -8,6 +8,7 @@ import { PackageManager } from '../context/context.types.js';
 import type { ExecResult } from './exec.utils.js';
 import {
   curlJson,
+  dependenciesOf,
   latestEligibleVersion,
   latestVersion,
   latestVersionInRange,
@@ -285,6 +286,22 @@ describe('peerDependenciesOf', () => {
       throw new Error('spawn error');
     });
     assert.deepEqual(peers, {});
+  });
+});
+
+describe('dependenciesOf', () => {
+  test('views the dependencies field of the exact version', async () => {
+    let asked: string[] = [];
+    const deps = await dependenciesOf('vite', '8.4.2', 'npm', '/repo', async cmd => {
+      asked = cmd;
+      return ok('{"rolldown":"~1.4.0"}\n');
+    });
+    assert.deepEqual(deps, { rolldown: '~1.4.0' });
+    assert.deepEqual(asked, ['npm', 'view', 'vite@8.4.2', 'dependencies', '--json']);
+  });
+
+  test('returns an empty object on a non-zero exit', async () => {
+    assert.deepEqual(await dependenciesOf('vite', '8.4.2', 'npm', '/repo', async () => fail()), {});
   });
 });
 
