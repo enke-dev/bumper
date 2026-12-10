@@ -1,5 +1,11 @@
 # @enke.dev/bumper
 
+# [0.22.0](https://github.com/enke-dev/bumper/compare/0.21.4...0.22.0) (2026-12-10)
+
+### Features
+
+* **core:** hold dependencies that clash with an override pin ([6af4522](https://github.com/enke-dev/bumper/commit/6af4522a9cbb64bfdd1d0d1f41431cb66eb5c171))
+
 ## [0.21.4](https://github.com/enke-dev/bumper/compare/0.21.3...0.21.4) (2026-12-09)
 
 ### Bug Fixes
