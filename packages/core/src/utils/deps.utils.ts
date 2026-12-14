@@ -5,6 +5,7 @@ import type { ModuleContext } from '../context/context.types.js';
 import { PackageManager } from '../context/context.types.js';
 import { execOk, toolExists } from './exec.utils.js';
 import { planLine, stepNote } from './output.utils.js';
+import type { PackageJson } from './package.types.js';
 
 /** Lockfiles owned by each package manager, removed on a clean install so the reinstall
  * re-resolves against the freshly rewritten `package.json`. */
@@ -142,7 +143,8 @@ export async function cleanInstall(ctx: ModuleContext, installCmd: string[]): Pr
  *
  * Best-effort and non-fatal: an older package-manager binary that predates the command (e.g. npm
  * < 11.16) simply reports an unknown command — ignored, like a corepack self-update that can't
- * run. Must run *after* install so the manager can see which installed deps carry scripts.
+ * run. Must run *after* install so the manager can see which installed deps carry scripts; pnpm
+ * only sees them after a `rebuild` (see {@link rebuildScripts}).
  */
 export async function approveScripts(ctx: ModuleContext, cmd: string[]): Promise<void> {
   if (cmd.length === 0) {
@@ -160,6 +162,52 @@ export async function approveScripts(ctx: ModuleContext, cmd: string[]): Promise
     await execOk(cmd, { cwd: ctx.cwd });
   } catch {
     // command absent on older package-manager versions (unknown command); ignore and continue.
+  }
+}
+
+/**
+ * Names of the packages npm's `allowScripts` approves, its keys without the version
+ * (`pnpm@12.29.0` → `pnpm`, `@scope/pkg@1.0.0` → `@scope/pkg`).
+ */
+export function allowedScriptPackages(pkg: PackageJson | null): string[] {
+  const names = Object.entries(pkg?.allowScripts ?? {})
+    .filter(([, allowed]) => allowed === true)
+    .map(([spec]) => spec.replace(/(?<=.)@.*$/, ''));
+  return [...new Set(names)];
+}
+
+/**
+ * Run the dependency install scripts {@link cleanInstall} skipped (`--ignore-scripts`), for the
+ * approved packages only, so the local `node_modules` ends up as a plain install leaves it. Without
+ * this, a package whose script swaps in a native binary (pnpm's own `postinstall`) stays a
+ * placeholder that fails to spawn (`ENOEXEC`) until the next manual install.
+ *
+ * - npm: `npm rebuild <approved…>`, named, as a bare `npm rebuild` also runs the root's own
+ *   `postinstall`, which `--ignore-scripts` deliberately skipped.
+ * - pnpm: `pnpm rebuild` builds the approved packages and registers the others as ignored builds,
+ *   which `approve-builds` needs to see after an `--ignore-scripts` install (it then builds those
+ *   it approves). So for pnpm it runs *before* {@link approveScripts}.
+ *
+ * Skipped with `runScripts`, as the install ran them already. Best-effort and non-fatal like
+ * {@link approveScripts}: a failing script (pnpm exits non-zero while builds await approval) must
+ * not abort the bump.
+ */
+export async function rebuildScripts(ctx: ModuleContext, cmd: string[]): Promise<void> {
+  if (cmd.length === 0 || ctx.config.runScripts) {
+    return;
+  }
+  if (ctx.dryRun) {
+    planLine(cmd.join(' '));
+    return;
+  }
+  const [bin] = cmd;
+  if (!bin || !toolExists(bin)) {
+    return;
+  }
+  try {
+    await execOk(cmd, { cwd: ctx.cwd });
+  } catch {
+    // a failing dependency script only leaves that package as the install left it
   }
 }
 

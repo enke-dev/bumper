@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { chmod, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, describe, test } from 'node:test';
 
 import { defaultRepoConfig } from '../config/config.js';
@@ -10,10 +10,12 @@ import type { ModuleContext } from '../context/context.types.js';
 import { PackageManager } from '../context/context.types.js';
 import { withTempDir } from '../testing/with-temp-dir.harness.js';
 import {
+  allowedScriptPackages,
   approveScripts,
   cleanInstall,
   installWithRetry,
   isPropagationLag,
+  rebuildScripts,
   selfUpdate,
 } from './deps.utils.js';
 
@@ -208,6 +210,63 @@ describe('approveScripts', () => {
       undefined
     );
     assert.equal(out.output(), '');
+  });
+});
+
+describe('allowedScriptPackages', () => {
+  test('names the approved packages without their version, scoped ones included', () => {
+    const allowScripts = { 'pnpm@12.29.0': true, '@scope/native@1.0.0': true, esbuild: true };
+    assert.deepEqual(allowedScriptPackages({ allowScripts }), ['pnpm', '@scope/native', 'esbuild']);
+  });
+
+  test('leaves out denied packages and lists one approved under several versions once', () => {
+    const allowScripts = { 'pnpm@12.25.1': true, 'pnpm@12.29.0': true, 'esbuild@0.27.0': false };
+    assert.deepEqual(allowedScriptPackages({ allowScripts }), ['pnpm']);
+  });
+
+  test('is empty without approvals or package.json', () => {
+    assert.deepEqual(allowedScriptPackages({}), []);
+    assert.deepEqual(allowedScriptPackages(null), []);
+  });
+});
+
+describe('rebuildScripts', () => {
+  test('dry-run plans the command', async () => {
+    out = captureStdout();
+    await rebuildScripts(ctx(), ['npm', 'rebuild', 'pnpm']);
+    assert.ok(out.output().includes('npm rebuild pnpm'));
+  });
+
+  test('is a no-op when the install ran the scripts already (runScripts)', async () => {
+    out = captureStdout();
+    const config = { ...defaultRepoConfig(), runScripts: true };
+    await rebuildScripts(ctx({ config }), ['pnpm', 'rebuild']);
+    assert.equal(out.output(), '');
+  });
+
+  test('is a no-op for an empty command (nothing approved)', async () => {
+    out = captureStdout();
+    assert.equal(await rebuildScripts(ctx({ dryRun: false }), []), undefined);
+    assert.equal(out.output(), '');
+  });
+
+  test('runs in the repo and swallows a failing rebuild (non-fatal)', async () => {
+    await withTempDir('rebuild-fails', async dir => {
+      const log = join(dir, 'log');
+      // found on PATH like a package manager; records its args, then fails like pnpm with ignored builds
+      const bin = join(dir, 'fake-pm-rebuild');
+      await writeFile(bin, `#!/bin/sh\necho "$*" >> "${log}"\nexit 1\n`);
+      await chmod(bin, 0o755);
+      const path = process.env['PATH'];
+      process.env['PATH'] = `${dir}${delimiter}${path ?? ''}`;
+      try {
+        const cmd = ['fake-pm-rebuild', 'rebuild', 'pnpm'];
+        assert.equal(await rebuildScripts(ctx({ dryRun: false, cwd: dir }), cmd), undefined);
+      } finally {
+        process.env['PATH'] = path;
+      }
+      assert.equal(await readFile(log, 'utf8'), 'rebuild pnpm\n');
+    });
   });
 });
 

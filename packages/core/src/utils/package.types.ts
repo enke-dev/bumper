@@ -13,5 +13,7 @@ export interface PackageJson {
   devDependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
+  /** npm's install-script approvals, keyed by `name@version` (or `name`). */
+  allowScripts?: Record<string, boolean>;
   [key: string]: unknown;
 }

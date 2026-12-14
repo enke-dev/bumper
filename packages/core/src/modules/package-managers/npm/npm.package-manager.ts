@@ -1,5 +1,10 @@
 import { PackageManager } from '../../../context/context.types.js';
-import { approveScripts, cleanInstall } from '../../../utils/deps.utils.js';
+import {
+  allowedScriptPackages,
+  approveScripts,
+  cleanInstall,
+  rebuildScripts,
+} from '../../../utils/deps.utils.js';
 import { readPackageJson, writePackageJson } from '../../../utils/fs.utils.js';
 import { planLine } from '../../../utils/output.utils.js';
 import { upgradeAllWorkspaces } from '../../../utils/upgrade.utils.js';
@@ -46,5 +51,7 @@ export const npmPackageManager: Module = {
     await alignNpmToNodeLts(ctx);
     await cleanInstall(ctx, ['npm', 'install']);
     await approveScripts(ctx, ['npm', 'approve-scripts', '--all']);
+    const approved = allowedScriptPackages(await readPackageJson(ctx.cwd));
+    await rebuildScripts(ctx, approved.length > 0 ? ['npm', 'rebuild', ...approved] : []);
   },
 };
