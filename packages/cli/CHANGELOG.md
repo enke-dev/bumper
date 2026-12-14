@@ -1,5 +1,11 @@
 # @enke.dev/bumper
 
+## [0.22.1](https://github.com/enke-dev/bumper/compare/0.22.0...0.22.1) (2026-12-14)
+
+### Bug Fixes
+
+* **core:** run approved install scripts after the clean install ([339a803](https://github.com/enke-dev/bumper/commit/339a8030707db9e10ecf3d9a95cfc4c1016da0dc))
+
 # [0.22.0](https://github.com/enke-dev/bumper/compare/0.21.4...0.22.0) (2026-12-10)
 
 ### Features
